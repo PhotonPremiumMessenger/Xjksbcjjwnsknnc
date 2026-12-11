@@ -1,0 +1,606 @@
+/* ============================================================
+   shop.js — магазин за XP
+   Товары: аватары, темы, рамки профиля и значки.
+   Состояние покупок и надетых предметов — в anilingo_shop.
+   ============================================================ */
+
+'use strict';
+
+/* ---------- Товары ---------- */
+
+const SHOP_ITEMS = [
+  /* --- Рамки аватара ---
+     Одна бесплатная — награда за первый пройденный урок.
+     Остальные дорогие: это долгая цель, а не покупка на вечер. */
+  { id: 'frame-first', category: 'frame', name: 'Первый шаг', desc: 'Скромное серебряное кольцо за первый урок', price: 0, frame: 'frame-first', icon: 'star', quest: 'Первый урок' },
+
+  /* --- Художественные рамки: картинка ложится поверх аватара.
+     Список живёт в frames.js, здесь только превращаем его в товары,
+     чтобы название, цена и картинка не дублировались в двух местах. --- */
+  ...(typeof AVATAR_FRAMES !== 'undefined'
+    ? AVATAR_FRAMES.map(frame => ({
+      id: frame.id,
+      category: 'frame',
+      name: frame.name,
+      desc: frame.desc,
+      price: frame.price,
+      frame: frame.id,
+      art: frame.file,
+      icon: 'star',
+      rarity: frame.price >= 10000 ? 'legendary' : (frame.price >= 8000 ? 'epic' : 'rare')
+    }))
+    : []),
+
+  /* --- Темы (акцентные цвета) --- */
+  { id: 'theme-sakura-plus', category: 'theme', name: 'Сакура+',   desc: 'Розовый акцент и мягкое свечение', price: 450, accent: '#FF9EC0', accentDark: '#C2477B', icon: 'sakura' },
+  { id: 'theme-midnight',    category: 'theme', name: 'Полночь',   desc: 'Холодный синий акцент',            price: 450, accent: '#7DB7FF', accentDark: '#2F5DA8', icon: 'moon' },
+  { id: 'theme-neon',        category: 'theme', name: 'Неон',      desc: 'Яркий бирюзовый акцент',           price: 500, accent: '#5EEAD4', accentDark: '#0E7C6B', icon: 'bolt' },
+  { id: 'theme-gold',        category: 'theme', name: 'Золото',    desc: 'Роскошный золотой акцент',         price: 600, accent: '#FFD166', accentDark: '#A67C00', icon: 'crown' },
+
+  /* --- Значки у ника --- */
+  { id: 'badge-first-steps', category: 'badge', name: 'Первые шаги', desc: 'Значок новичка',        price: 150, badge: '👣', badgeId: 'first_steps', icon: 'star',   rarity: 'common' },
+  { id: 'badge-sakura',      category: 'badge', name: 'Сакура',      desc: 'Нежный значок',         price: 200, badge: '🌸', badgeId: 'sakura',      icon: 'sakura', rarity: 'common' },
+  { id: 'badge-samurai',     category: 'badge', name: 'Самурай',     desc: 'Значок для упорных',    price: 300, badge: '⚔', badgeId: 'samurai',     icon: 'sword',  rarity: 'rare' },
+  { id: 'badge-sensei',      category: 'badge', name: 'Сэнсэй',      desc: 'Значок знатока',        price: 500, badge: '👘', badgeId: 'sensei',      icon: 'book',   rarity: 'rare' },
+  { id: 'badge-neon',        category: 'badge', name: 'Неон',        desc: 'Значок скорости',       price: 650, badge: '⚡', badgeId: 'neon',        icon: 'bolt',   rarity: 'epic' },
+  { id: 'badge-master',      category: 'badge', name: 'Мастер',      desc: 'Значок профессионала',  price: 800, badge: '🎋', badgeId: 'master',      icon: 'trophy', rarity: 'epic' },
+  { id: 'badge-legend',      category: 'badge', name: 'Легенда',     desc: 'Значок для легенд',     price: 1200, badge: '🐉', badgeId: 'legend',     icon: 'crown',  rarity: 'legendary' },
+  { id: 'badge-weekly',      category: 'badge', name: 'Челленджер',  desc: 'Только за челлендж недели', price: 0, badge: '🏅', badgeId: 'weekly', icon: 'flag', exclusive: true, rarity: 'legendary' }
+];
+
+/* ---------- Состояние магазина ---------- */
+
+const SHOP_CATEGORIES = [
+  { id: 'all',    name: 'Все' },
+  { id: 'frame',  name: 'Рамки' },
+  { id: 'theme',  name: 'Темы' },
+  { id: 'badge',  name: 'Значки' }
+];
+
+/** Читает состояние магазина из локального сохранения. */
+function readLocalShopState() {
+  const saved = readJSON(XP_KEYS.shop, null);
+
+  return {
+    owned: Array.isArray(saved && saved.owned) ? saved.owned : [],
+    equipped: {
+      frame: (saved && saved.equipped && saved.equipped.frame) || '',
+      badge: (saved && saved.equipped && saved.equipped.badge) || '',
+      theme: (saved && saved.equipped && saved.equipped.theme) || ''
+    },
+    purchases: Number(saved && saved.purchases) || 0
+  };
+}
+
+/** Читает состояние магазина. */
+function getShopState() {
+  // Серверная система: источник истины — кошелёк. Пока его кэш
+  // не загружен (свежая страница), показываем последнее локальное
+  // состояние — иначе рамка и покупки «пропадают» до ответа /shop.
+  if (typeof LevelClient !== 'undefined' && LevelClient.shopState) {
+    return LevelClient._cachedShopState || readLocalShopState();
+  }
+
+  return readLocalShopState();
+}
+
+/** Сохраняет состояние магазина: локально + в кэш серверного кошелька,
+    чтобы все страницы видели одно и то же до следующей синхронизации. */
+function saveShopState(state) {
+  writeJSON(XP_KEYS.shop, state);
+  if (typeof LevelClient !== 'undefined' && LevelClient.shopState) {
+    LevelClient._cachedShopState = state;
+  }
+}
+
+/** Находит товар по id. */
+function getShopItem(id) {
+  return SHOP_ITEMS.find(item => item.id === id) || null;
+}
+
+/** Куплен ли товар (или выдан наградой). */
+function ownsShopItem(id) {
+  return getShopState().owned.includes(id);
+}
+
+/**
+ * Выдаёт предмет бесплатно: за уровень, челлендж или пасхалку.
+ * @param {string} id
+ * @param {string} source — 'level' | 'weekly' | 'easter' | 'event'
+ */
+function unlockShopItem(id, source = 'event', silent = false) {
+  // Серверная система: предметы выдаёт только сервер, а уведомления
+  // о новых наградах показывает level-client.js один раз — здесь
+  // молча обновляем кэш, иначе тост повторяется на каждой странице
+  if (typeof LevelClient !== 'undefined' && LevelClient.status) {
+    if (LevelClient.shopState) LevelClient.shopState().catch(() => {});
+    if (typeof applyShopStyles === 'function') applyShopStyles();
+    return false;
+  }
+
+  const item = getShopItem(id);
+  if (!item) return false;
+
+  const state = getShopState();
+  if (state.owned.includes(id)) return false;
+
+  state.owned.push(id);
+  saveShopState(state);
+
+  if (!silent && typeof showToast === 'function') {
+    const labels = {
+      level: 'Награда за уровень',
+      weekly: 'Награда за челлендж',
+      easter: 'Секретная награда',
+      event: 'Новый предмет'
+    };
+    showToast(labels[source] || 'Новый предмет', item.name + ' теперь твой', 'success');
+  }
+
+  applyShopStyles();
+
+  if (typeof renderShop === 'function') renderShop();
+  return true;
+}
+
+/* ---------- Покупка и экипировка ---------- */
+
+/** Покупает предмет за XP. */
+async function buyShopItem(id) {
+  const item = getShopItem(id);
+  if (!item) return;
+
+  if (item.exclusive) {
+    showToast('Эксклюзив', 'Этот значок нельзя купить — только заработать', 'warning');
+    return;
+  }
+
+  // Новая серверная система: покупки проходят через кошелёк
+  if (typeof LevelClient !== 'undefined' && LevelClient.shopBuy) {
+    const result = await LevelClient.shopBuy(id);
+    if (result && result.ok) {
+      // Сразу отмечаем предмет своим в локальном состоянии...
+      const state = getShopState();
+      if (!state.owned.includes(id)) {
+        state.owned.push(id);
+        state.purchases += 1;
+        saveShopState(state);
+      }
+      showToast('Куплено', item.name + ' за ' + item.price + ' XP', 'success');
+      if (typeof renderShop === 'function') renderShop();
+      if (typeof refreshAniLingoUI === 'function') refreshAniLingoUI();
+      // ...а следом подтягиваем истину с сервера (баланс, владение)
+      LevelClient.shopState().then(() => {
+        saveShopState(LevelClient._cachedShopState);
+        if (typeof renderShop === 'function') renderShop();
+        if (typeof applyShopStyles === 'function') applyShopStyles();
+      }).catch(() => {});
+      return;
+    }
+    if (result && result.reason === 'owned') {
+      // Уже куплено — просто надеваем
+      equipShopItem(id);
+      return;
+    }
+    if (result && result.reason === 'not-for-sale') {
+      showToast('Эксклюзив', 'Этот предмет нельзя купить — только заработать', 'warning');
+      return;
+    }
+    showToast('Не хватает XP', 'Нужно ещё ' + (result && result.missing || item.price) + ' XP', 'warning');
+    return;
+  }
+
+  // Старая локальная система (для офлайн-режима)
+  if (ownsShopItem(id)) {
+    equipShopItem(id);
+    return;
+  }
+
+  if (getXP() < item.price) {
+    const missing = item.price - getXP();
+    showToast('Не хватает XP', 'Нужно ещё ' + missing + ' XP. Проходи уроки и задания', 'warning');
+    return;
+  }
+
+  if (!spendXP(item.price)) {
+    showToast('Ошибка', 'Не удалось списать XP', 'error');
+    return;
+  }
+
+  const state = getShopState();
+  state.owned.push(id);
+  state.purchases += 1;
+  saveShopState(state);
+
+  if (typeof trackGoal === 'function') {
+    trackGoal('shop_purchase', { category: item.category, price: item.price });
+  }
+
+  notifyAction('shop', 1, { reason: 'Покупка: ' + item.name });
+
+  showToast('Куплено', item.name + ' за ' + item.price + ' XP', 'success');
+
+  // Купленную рамку сразу надеваем — её видно тут же
+  equipShopItem(id, true);
+  if (typeof renderShop === 'function') renderShop();
+  if (typeof renderProfileLevel === 'function') renderProfileLevel();
+}
+
+/**
+ * Надевает предмет нужной категории.
+ * @param {string} id
+ * @param {boolean} silent
+ */
+function equipShopItem(id, silent = false) {
+  const item = getShopItem(id);
+  if (!item || !['frame', 'badge', 'theme'].includes(item.category)) return false;
+
+  const state = getShopState();
+  const same = state.equipped[item.category] === item.id;
+
+  // Повторный клик снимает предмет (кроме темы)
+  state.equipped[item.category] = same && item.category !== 'theme' ? '' : item.id;
+
+  // Надел тему магазина — значит она теперь главная, палитра уступает.
+  // Снимаем отметку «палитра выбрана руками» (в theme-v2.js).
+  if (item.category === 'theme' && state.equipped.theme) {
+    try { localStorage.removeItem('anilingo_palette_manual'); }
+    catch (error) { /* приватный режим — не страшно */ }
+  }
+
+  saveShopState(state);
+
+  applyShopStyles();
+
+  // Фиксируем экипировку на сервере — иначе на других страницах
+  // и устройствах надетый предмет пропадает
+  if (typeof LevelClient !== 'undefined' && LevelClient.shopEquip) {
+    LevelClient.shopEquip(id).catch(() => {});
+  }
+
+  if (!silent && typeof showToast === 'function') {
+    showToast(
+      state.equipped[item.category] ? 'Надето' : 'Снято',
+      item.name,
+      'info'
+    );
+  }
+
+  if (typeof renderShop === 'function') renderShop();
+  if (typeof renderProfileLevel === 'function') renderProfileLevel();
+  return true;
+}
+
+/* ---------- Применение стилей ---------- */
+
+/**
+ * Применяет надетые рамку, значок и тему ко всем страницам.
+ * Вызывается при загрузке и после покупки.
+ */
+function applyShopStyles() {
+  const state = getShopState();
+
+  // Рамка аватара: класс вешает avatar.js на все слоты сразу
+  if (typeof paintAvatarSlots === 'function') {
+    paintAvatarSlots();
+  } else {
+    const frame = state.equipped.frame ? getShopItem(state.equipped.frame) : null;
+    document.querySelectorAll('[data-avatar-slot]').forEach(el => {
+      SHOP_ITEMS.forEach(item => {
+        if (item.frame) el.classList.remove(item.frame);
+      });
+      if (frame && frame.frame) el.classList.add(frame.frame);
+    });
+  }
+
+  // Значок у ника: рисуем SVG, если модуль значков подключён
+  if (typeof renderEquippedBadge === 'function') {
+    renderEquippedBadge();
+  } else {
+    document.querySelectorAll('[data-profile-badge]').forEach(el => {
+      const badge = state.equipped.badge ? getShopItem(state.equipped.badge) : null;
+      el.textContent = badge ? badge.badge : '';
+      el.classList.toggle('hidden', !badge);
+    });
+  }
+
+  // Акцентная тема из магазина
+  const theme = state.equipped.theme ? getShopItem(state.equipped.theme) : null;
+  const root = document.documentElement;
+
+  // Палитра, выбранная руками, важнее темы магазина: иначе смена палитры
+  // выглядела так, будто ничего не происходит
+  const paletteManual = (function () {
+    try { return localStorage.getItem('anilingo_palette_manual') === '1'; }
+    catch (error) { return false; }
+  })();
+
+  if (theme && theme.accent && !paletteManual) {
+    // theme-v2 ставит акцент и на <html>, и на <body>: на body могут
+    // остаться инлайновые числа палитры, которые иначе затенят тему.
+    if (typeof applyPaletteColors === 'function') {
+      applyPaletteColors({ quiet: true });
+    } else {
+      const tone = hexToHslTone(theme.accent);
+      [root, document.body].forEach(node => {
+        if (!node) return;
+        node.style.setProperty('--accent-hue', String(tone.hue));
+        node.style.setProperty('--accent-sat', tone.sat + '%');
+        node.style.setProperty('--accent-l', tone.light + '%');
+      });
+    }
+
+    document.body.classList.add('has-shop-theme');
+    document.body.dataset.shopTheme = theme.id;
+  } else {
+    // Возвращаем цвет из настроек: он хранится отдельно и не теряется
+    if (typeof applyAccentSettings === 'function') {
+      applyAccentSettings();
+    } else {
+      root.style.removeProperty('--accent-hue');
+      root.style.removeProperty('--accent-sat');
+      root.style.removeProperty('--accent-l');
+    }
+
+    document.body.classList.remove('has-shop-theme');
+    delete document.body.dataset.shopTheme;
+  }
+}
+
+/** #RRGGBB → три числа цвета сайта: оттенок, насыщенность, светлота. */
+function hexToHslTone(hex) {
+  const clean = String(hex || '').replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map(ch => ch + ch).join('') : clean;
+  const r = parseInt(full.slice(0, 2), 16) || 0;
+  const g = parseInt(full.slice(2, 4), 16) || 0;
+  const b = parseInt(full.slice(4, 6), 16) || 0;
+
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const delta = max - min;
+
+  let hue = 0;
+  if (delta) {
+    if (max === rn) hue = ((gn - bn) / delta) % 6;
+    else if (max === gn) hue = (bn - rn) / delta + 2;
+    else hue = (rn - gn) / delta + 4;
+  }
+
+  hue = Math.round(hue * 60);
+  if (hue < 0) hue += 360;
+
+  const light = (max + min) / 2;
+  const sat = delta ? delta / (1 - Math.abs(2 * light - 1)) : 0;
+
+  return { hue: hue, sat: Math.round(sat * 100), light: Math.round(light * 100) };
+}
+
+/** #RRGGBB → rgba(r, g, b, a) для мягких подложек. */
+function hexToRgba(hex, alpha) {
+  const clean = String(hex || '').replace('#', '');
+  const full = clean.length === 3
+    ? clean.split('').map(ch => ch + ch).join('')
+    : clean;
+
+  const r = parseInt(full.slice(0, 2), 16) || 0;
+  const g = parseInt(full.slice(2, 4), 16) || 0;
+  const b = parseInt(full.slice(4, 6), 16) || 0;
+
+  return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + alpha + ')';
+}
+
+/* ---------- Отрисовка страницы магазина ---------- */
+
+let shopFilter = 'all';
+
+/** Переключает категорию магазина. */
+function filterShop(category, button) {
+  shopFilter = category;
+  document.querySelectorAll('.shop-filters .chip').forEach(chip => chip.classList.remove('chip-active'));
+  if (button) button.classList.add('chip-active');
+  renderShop();
+}
+
+/** Рисует сетку товаров. */
+function renderShop() {
+  const grid = document.getElementById('shopGrid');
+  if (!grid) return;
+
+  const state = getShopState();
+  const xp = getXP();
+  const owner = typeof apiIsAdmin === 'function' && apiIsAdmin();
+  // Уровень берётся из накопленного XP, покупки — из отдельного кошелька.
+  // До ответа сервера или в статическом режиме остаётся локальный fallback.
+  const walletBalance = Number.isSafeInteger(state.balance) && state.balance >= 0
+    ? state.balance
+    : xp;
+  const items = SHOP_ITEMS.filter(item => shopFilter === 'all' || item.category === shopFilter);
+
+  // Баланс и сводка в шапке страницы
+  const balance = document.getElementById('shopBalance');
+  if (balance) {
+    // У владельца сайта монеты бесконечны (сервер не списывает) — так и показываем
+    balance.textContent = owner
+      ? '∞ XP'
+      : (typeof formatXPValue === 'function' ? formatXPValue(walletBalance) : walletBalance) + ' XP';
+  }
+
+  const levelEl = document.getElementById('shopLevel');
+  if (levelEl) levelEl.textContent = getLevelInfo(xp).level;
+
+  // Серверный уровень точнее локального (и знает про почётный 1000-й)
+  if (levelEl && typeof LevelClient !== 'undefined' && LevelClient.status) {
+    LevelClient.status().then(s => {
+      if (s && s.active) levelEl.textContent = s.level;
+    }).catch(() => {});
+  }
+
+  const ownedEl = document.getElementById('shopOwned');
+  if (ownedEl) {
+    const total = SHOP_ITEMS.filter(item => !item.exclusive).length;
+    ownedEl.textContent = state.owned.filter(id => getShopItem(id)).length + ' / ' + total;
+  }
+
+  grid.innerHTML = '';
+
+  items.forEach(item => {
+    const owned = state.owned.includes(item.id);
+    const equipped = state.equipped[item.category] === item.id;
+    // Совпадает с серверной логикой: владелец не платит, остальные
+    // тратят баланс кошелька, а не накопленный уровеньный XP.
+    const affordable = owner || walletBalance >= item.price;
+
+    const card = document.createElement('article');
+    card.className = 'shop-card' + (owned ? ' is-owned' : '') + (equipped ? ' is-equipped' : '') +
+      (item.rarity ? ' rarity-' + item.rarity : '');
+
+    // Превью: рамку показываем на своём аватаре — видно, как она смотрится
+    const preview = item.category === 'frame' && typeof avatarMarkup === 'function'
+      ? avatarMarkup(avatarCurrentName(), {
+        size: 124,
+        frame: item.frame,
+        photo: typeof getCurrentAvatar === 'function' ? getCurrentAvatar() : ''
+      })
+      : (item.badgeId && typeof badgeMarkup === 'function'
+          ? badgeMarkup(item.badgeId, 68, true)
+          : achievementIconMarkup({ icon: item.icon || 'star' }, true));
+
+    card.innerHTML = `
+      <div class="shop-preview ${item.category === 'frame' ? 'is-avatar' : ''} ${item.category === 'theme' ? 'is-theme' : ''}">
+        ${item.category === 'theme'
+          ? '<span class="shop-swatch" style="background:linear-gradient(135deg,' + item.accent + ',' + item.accentDark + ')"></span>'
+          : preview}
+      </div>
+      <div class="shop-body">
+        <div class="shop-head">
+          <h3 class="shop-name"></h3>
+          <span class="shop-price">${item.exclusive ? 'эксклюзив' : item.price + ' XP'}</span>
+        </div>
+        <p class="shop-desc"></p>
+        <div class="shop-actions"></div>
+      </div>
+    `;
+
+    card.querySelector('.shop-name').textContent = item.name;
+    card.querySelector('.shop-desc').textContent = item.desc;
+
+    const actions = card.querySelector('.shop-actions');
+
+    if (item.quest) {
+      // Награда за дело, а не за XP: купить нельзя, выдаётся автоматически
+      const note = document.createElement('span');
+      note.className = 'shop-note' + (owned ? ' is-ok' : '');
+      note.textContent = owned ? 'Получено ✓' : 'Награда: ' + item.quest;
+      actions.appendChild(note);
+    } else if (item.exclusive) {
+      const note = document.createElement('span');
+      note.className = 'shop-note';
+      note.textContent = owned ? 'Заработано' : 'Только за челлендж недели';
+      actions.appendChild(note);
+    } else if (!owned) {
+      const buy = document.createElement('button');
+      buy.className = 'btn btn-primary btn-small';
+      buy.textContent = affordable ? 'Купить' : 'Не хватает XP';
+      buy.disabled = !affordable;
+      buy.addEventListener('click', () => buyShopItem(item.id));
+      actions.appendChild(buy);
+    } else if (['frame', 'badge', 'theme'].includes(item.category)) {
+      const equip = document.createElement('button');
+      equip.className = equipped ? 'btn btn-ghost btn-small' : 'btn btn-outline btn-small';
+      equip.textContent = equipped ? 'Надето ✓' : 'Надеть';
+      equip.addEventListener('click', () => equipShopItem(item.id));
+      actions.appendChild(equip);
+    } else {
+      const note = document.createElement('span');
+      note.className = 'shop-note is-ok';
+      note.textContent = 'Куплено';
+      actions.appendChild(note);
+    }
+
+    grid.appendChild(card);
+  });
+}
+
+/* ---------- Награда за первый урок ---------- */
+
+/**
+ * Выдаёт простую рамку «Первый шаг» за первый пройденный урок.
+ * Купить её нельзя: price 0 и quest. Повторный вызов ничего не делает.
+ */
+function lockFirstFrame() {
+  const item = getShopItem('frame-first');
+  if (!item) return false;
+
+  const state = getShopState();
+  if (state.owned.includes(item.id)) return false;
+
+  state.owned.push(item.id);
+  saveShopState(state);
+
+  // Если рамки ещё нет — сразу надеваем, чтобы награда была видна
+  if (!getShopState().equipped.frame) {
+    equipShopItem(item.id, true);
+  }
+
+  if (typeof showToast === 'function') {
+    showToast('Рамка «Первый шаг»', 'Открылась за первый пройденный урок', 'success');
+  }
+
+  applyShopStyles();
+  if (typeof renderShop === 'function' && document.getElementById('shopGrid')) renderShop();
+  return true;
+}
+
+/* ---------- Инициализация ---------- */
+
+document.addEventListener('DOMContentLoaded', () => {
+  applyShopStyles();
+  if (document.getElementById('shopGrid')) {
+    renderShop();
+  }
+
+  // Подтягиваем серверное состояние кошелька: оно главнее локального.
+  // После ответа перерисовываем рамки/значки/тему на этой странице.
+  if (typeof LevelClient !== 'undefined' && LevelClient.shopState) {
+    LevelClient.shopState().then(() => {
+      // shopState() сам кладёт кошелёк в LevelClient._cachedShopState
+      const remote = LevelClient._cachedShopState;
+      if (!remote) return;
+
+      // Сверка экипировки: у части пользователей предмет надет только
+      // локально (старый клиент не слал её на сервер). Если сервер
+      // подтверждает владение, но слот пуст — доносим локальную
+      // экипировку до сервера, а не стираем её.
+      const local = readLocalShopState();
+      ['frame', 'badge', 'theme'].forEach(slot => {
+        const localId = local.equipped[slot];
+        if (!remote.equipped[slot] && localId && remote.owned.includes(localId)) {
+          remote.equipped[slot] = localId;
+          LevelClient.shopEquip(localId).catch(() => {});
+        }
+      });
+
+      saveShopState(remote);
+      applyShopStyles();
+      if (document.getElementById('shopGrid')) renderShop();
+    }).catch(() => {});
+  }
+});
+
+/* Экспорт в глобальную область */
+window.SHOP_ITEMS = SHOP_ITEMS;
+window.SHOP_CATEGORIES = SHOP_CATEGORIES;
+window.getShopState = getShopState;
+window.getShopItem = getShopItem;
+window.ownsShopItem = ownsShopItem;
+window.unlockShopItem = unlockShopItem;
+window.buyShopItem = buyShopItem;
+window.equipShopItem = equipShopItem;
+window.applyShopStyles = applyShopStyles;
+window.lockFirstFrame = lockFirstFrame;
+window.hexToRgba = hexToRgba;
+window.filterShop = filterShop;
+window.renderShop = renderShop;

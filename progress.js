@@ -1,0 +1,273 @@
+/* ============================================================
+   progress.js — прогресс уроков и озвучка слов
+   Всё хранится в localStorage под ключами anilingo_progress
+   и anilingo_achievements. Достижения — в js/achievements.js,
+   опыт, уровни и стрик — в js/xp.js.
+   ============================================================ */
+
+'use strict';
+
+/* ---------- Достижения ---------- */
+
+// Раньше здесь был список из шести достижений.
+// Теперь все 100 достижений живут в js/achievements.js,
+// а прогресс только сообщает о событиях (урок, слова, стрик).
+
+/* ---------- Базовые функции прогресса ---------- */
+
+/** Пустой прогресс для нового игрока. */
+function emptyProgress() {
+  return {
+    lessons: {},        // { '1': { percent, best, completed, updatedAt } }
+    words: [],          // выученные слова (jp-строки)
+    streak: {           // серия дней подряд
+      count: 0,
+      last: ''
+    },
+    startedAt: new Date().toISOString()
+  };
+}
+
+/** Читает прогресс из localStorage. */
+function getProgress() {
+  const saved = readJSON(STORAGE_KEYS.progress, null);
+
+  if (!saved || typeof saved !== 'object') return emptyProgress();
+
+  // Приводим структуру к ожидаемому виду (на случай старых данных)
+  return {
+    lessons: saved.lessons && typeof saved.lessons === 'object' ? saved.lessons : {},
+    words: Array.isArray(saved.words) ? saved.words : [],
+    streak: saved.streak && typeof saved.streak === 'object'
+      ? { count: Number(saved.streak.count) || 0, last: saved.streak.last || '' }
+      : { count: 0, last: '' },
+    startedAt: saved.startedAt || new Date().toISOString()
+  };
+}
+
+/** Сохраняет прогресс. */
+function saveProgress(progress) {
+  writeJSON(STORAGE_KEYS.progress, progress);
+}
+
+/** Прогресс конкретного урока. */
+function getLessonProgress(lessonId) {
+  const progress = getProgress();
+  return progress.lessons[String(lessonId)] || null;
+}
+
+/* ---------- Даты и серия дней ---------- */
+
+/** Дата в формате YYYY-MM-DD (локальная). */
+function todayKey() {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return now.getFullYear() + '-' + month + '-' + day;
+}
+
+/** Дата вчера в том же формате. */
+function yesterdayKey() {
+  const date = new Date();
+  date.setDate(date.getDate() - 1);
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return date.getFullYear() + '-' + month + '-' + day;
+}
+
+/** Обновляет серию дней: сегодня, вчера или сброс. */
+function touchStreak(progress) {
+  const today = todayKey();
+  const last = progress.streak.last;
+
+  if (last === today) return progress.streak;
+
+  if (last === yesterdayKey()) {
+    progress.streak.count += 1;
+  } else {
+    progress.streak.count = 1;
+  }
+
+  progress.streak.last = today;
+
+  // Дублируем серию в новый ключ anilingo_streak (если модуль XP подключён)
+  if (typeof saveStreak === 'function') {
+    saveStreak({
+      count: progress.streak.count,
+      best: Math.max(progress.streak.count, progress.streak.best || 0),
+      last: today
+    });
+  }
+
+  return progress.streak;
+}
+
+/* ---------- Достижения: совместимость ---------- */
+
+// Основная логика — в js/achievements.js.
+// Обёртки оставлены, чтобы старый код продолжал работать.
+
+/** Массив id открытых достижений. */
+function getUnlockedAchievements() {
+  const list = readJSON(STORAGE_KEYS.achievements, []);
+  return Array.isArray(list) ? list : [];
+}
+
+/** Открыто ли достижение. */
+function hasAchievement(id) {
+  return getUnlockedAchievements().includes(id);
+}
+
+/**
+ * Резервная проверка достижений на страницах без js/achievements.js.
+ * Там, где модуль подключён, его объявление перекрывает это значение.
+ */
+if (typeof window.checkAchievements !== 'function') {
+  window.checkAchievements = function checkAchievementsFallback() {
+    return [];
+  };
+}
+
+/** Старые всплывашки больше не нужны: toast показывает achievements.js. */
+function announceAchievements() {
+  return [];
+}
+
+/* ---------- Подсчёт статистики ---------- */
+
+/** Сколько уроков пройдено. */
+function countCompletedLessons(progress) {
+  const data = progress || getProgress();
+  return Object.keys(data.lessons).filter(id => data.lessons[id].completed).length;
+}
+
+/**
+ * Сводная статистика для профиля и карточек.
+ * Уровень растёт каждые 500 XP.
+ */
+function getStats() {
+  const progress = getProgress();
+  const lessons = countCompletedLessons(progress);
+  const words = progress.words.length;
+
+  // Опыт теперь единый: из системы XP (js/xp.js)
+  const xp = typeof getXP === 'function' ? getXP() : lessons * 120 + words * 5;
+  const info = typeof getLevelInfo === 'function'
+    ? getLevelInfo(xp)
+    : { level: Math.floor(xp / 500) + 1, nextAt: (Math.floor(xp / 500) + 1) * 500 };
+
+  const streak = typeof getStreak === 'function' ? getStreak().count : progress.streak.count;
+
+  return {
+    lessons: lessons,
+    words: words,
+    days: streak,
+    xp: xp,
+    xpMax: info.nextAt,
+    level: info.level,
+    achievements: getUnlockedAchievements()
+  };
+}
+
+/* ---------- Завершение урока ---------- */
+
+/**
+ * Записывает прохождение урока: процент, лучший результат,
+ * выученные слова, серию дней и достижения.
+ *
+ * @param {number} lessonId
+ * @param {number} correct — верных ответов в тесте
+ * @param {number} total   — всего вопросов
+ * @returns {{percent:number, newWords:number, achievements:Array}}
+ */
+function completeLesson(lessonId, correct, total, answers) {
+  const progress = getProgress();
+  const id = String(lessonId);
+  const percent = total > 0 ? Math.round((correct / total) * 100) : 100;
+  const lesson = (window.anilingo_lessons || []).find(item => String(item.id) === id);
+
+  // Обновляем запись урока
+  const previous = progress.lessons[id] || { best: 0 };
+  progress.lessons[id] = {
+    percent: percent,
+    best: Math.max(previous.best || 0, percent),
+    completed: true,
+    updatedAt: new Date().toISOString()
+  };
+
+  // Добавляем слова урока в копилку (без повторов). Серверу нужны
+  // ИНДЕКСЫ новых слов в массиве lesson.words — он сам проверяет
+  // и начисляет +5 XP за каждое, один раз.
+  const newWordIndexes = [];
+  if (lesson && Array.isArray(lesson.words)) {
+    lesson.words.forEach((word, index) => {
+      if (!progress.words.includes(word.jp)) {
+        progress.words.push(word.jp);
+        newWordIndexes.push(index);
+      }
+    });
+  }
+
+  touchStreak(progress);
+  saveProgress(progress);
+
+  // Счётчики и задания двигаем ПОСЛЕ ответа сервера: иначе задание
+  // «Пройди урок» улетит на сервер раньше самого урока, и сервер
+  // честно ответит «ещё не выполнено».
+  const notifyLocal = () => {
+    if (typeof notifyAction === 'function') {
+      notifyAction('lesson', 1, { lessonId: id, percent: percent });
+      if (newWordIndexes.length > 0) notifyAction('word', newWordIndexes.length, { reason: 'Новые слова' });
+    }
+  };
+
+  // Серверная проверка: урок с ответами уходит на сервер
+  if (typeof LevelClient !== 'undefined' && LevelClient.lessonComplete) {
+    const answerList = Array.isArray(answers) ? answers : [];
+    LevelClient.lessonComplete(id, answerList, newWordIndexes)
+      .then(res => {
+        if (res && res.ok === false && typeof showToast === 'function') {
+          showToast('Сервер не засчитал урок', res.message || 'Обнови страницу и попробуй ещё раз', 'error');
+        }
+        if (typeof LevelClient.clearCache === 'function') LevelClient.clearCache();
+      })
+      .catch(() => {
+        if (typeof showToast === 'function') {
+          showToast('Нет связи с сервером', 'Урок не сохранился. Проверь интернет и обнови страницу', 'error');
+        }
+      })
+      .finally(notifyLocal);
+  } else {
+    notifyLocal();
+  }
+
+  // Первый пройденный урок открывает бесплатную рамку «Первый шаг»
+  if (typeof window.grantFirstLessonFrame === 'function') {
+    try { window.grantFirstLessonFrame(); } catch (error) { /* не критично */ }
+  }
+
+  // Достижения проверяет модуль achievements.js
+  const fresh = typeof window.checkAchievements === 'function' ? window.checkAchievements() : [];
+
+  return { percent: percent, newWords: newWordIndexes.length, achievements: fresh };
+}
+
+// Полный сброс прогресса объявлен в js/backup.js (с подтверждением и очисткой
+// всех ключей) — там же и кнопка в настройках. Здесь не дублируем.
+
+/* ---------- Озвучка ---------- */
+
+// Раньше здесь жил Web Speech API: голос зависел от системы, и на
+// телефоне без японского языка выходила каша. Теперь озвучка
+// приходит с сервера (js/tts.js, POST /api/tts) — функции
+// speakJapanese(), speakRussian() и isSpeechSupported() объявлены там.
+
+/* Экспорт в глобальную область */
+window.getProgress = getProgress;
+window.saveProgress = saveProgress;
+window.getLessonProgress = getLessonProgress;
+window.getUnlockedAchievements = getUnlockedAchievements;
+window.hasAchievement = hasAchievement;
+window.getStats = getStats;
+window.completeLesson = completeLesson;
+window.countCompletedLessons = countCompletedLessons;
